@@ -32,19 +32,19 @@ class FakeClient:
     def heartbeat(self, capabilities, version, state):
         self.calls.append(("heartbeat", {"capabilities": capabilities, "state": state}))
 
-    def task_heartbeat(self, task_id, progress, stage, stage_code=None):
-        self.calls.append(("task_heartbeat", {"progress": progress, "stage": stage, "stage_code": stage_code}))
+    def task_heartbeat(self, task_id, progress, stage, stage_code=None, *, attempt=None):
+        self.calls.append(("task_heartbeat", {"progress": progress, "stage": stage, "stage_code": stage_code, "attempt": attempt}))
         if self.heartbeat_error:
             raise self.heartbeat_error
         return "2026-09-29T12:06:00Z"
 
-    def complete(self, task_id, outputs, meta=None):
-        self.calls.append(("complete", {"outputs": outputs, "meta": meta}))
+    def complete(self, task_id, outputs, meta=None, *, attempt=None):
+        self.calls.append(("complete", {"outputs": outputs, "meta": meta, "attempt": attempt}))
         if self.complete_errors:
             raise self.complete_errors.pop(0)
 
-    def fail(self, task_id, error, retryable):
-        self.calls.append(("fail", {"task_id": task_id, "error": error, "retryable": retryable}))
+    def fail(self, task_id, error, retryable, *, attempt=None):
+        self.calls.append(("fail", {"task_id": task_id, "error": error, "retryable": retryable, "attempt": attempt}))
         return retryable
 
     def download(self, url, dest: Path, *, check_abort=None):
@@ -109,6 +109,9 @@ def test_happy_path_downloads_renders_uploads_and_completes(config):
     assert client.named("task_heartbeat"), "the lease thread must heartbeat while the step runs"
     assert not client.named("fail")
     assert not any((config.work_dir).iterdir()), "work dirs are removed after the task"
+    # Every lease call names the attempt it belongs to, so a stale process cannot touch a newer one.
+    assert complete["attempt"] == 1
+    assert all(beat["attempt"] == 1 for beat in client.named("task_heartbeat"))
 
 
 def test_claim_advertises_all_capabilities_when_ready(config):
@@ -155,6 +158,7 @@ def test_failures_are_classified(config, exc, retryable):
     assert make_worker(config, client, raises(exc)).run_once() == "failed"
     fail = client.named("fail")[0]
     assert fail["retryable"] is retryable and fail["task_id"] == TASK_ID
+    assert fail["attempt"] == 1
 
 
 def test_invalid_claimed_task_is_failed_permanently(config):

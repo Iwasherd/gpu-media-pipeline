@@ -53,13 +53,13 @@ class FakeApi:
     def heartbeat(self, capabilities, version, state):
         self.heartbeats += 1
 
-    def task_heartbeat(self, task_id, progress, stage, stage_code=None):
+    def task_heartbeat(self, task_id, progress, stage, stage_code=None, *, attempt=None):
         return "2030-01-01T00:00:00Z"
 
-    def complete(self, task_id, outputs, meta=None):
+    def complete(self, task_id, outputs, meta=None, *, attempt=None):
         self.completed.append({"task_id": task_id, "outputs": outputs, "meta": meta})
 
-    def fail(self, task_id, error, retryable):
+    def fail(self, task_id, error, retryable, *, attempt=None):
         self.failed.append({"task_id": task_id, "error": error, "retryable": retryable})
         return retryable
 

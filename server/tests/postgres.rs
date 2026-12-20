@@ -1,6 +1,9 @@
-//! The Postgres adapters against a real database. Set `TEST_DATABASE_URL`
-//! (any empty-ish database; every test works in its own schema); without it
-//! the tests print a note and pass, so `cargo test` works on a bare laptop.
+//! The Postgres adapters against a real database. Every test is `#[ignore]`d,
+//! so a bare `cargo test` skips them visibly (they are listed as ignored, not
+//! passed). Run them with `TEST_DATABASE_URL=... cargo test -- --ignored`
+//! (any empty-ish database; every test works in its own schema). With
+//! `--ignored` and no `TEST_DATABASE_URL` they fail instead of passing
+//! without having tested anything.
 //!
 //! These cover what the in-memory store cannot prove: `FOR UPDATE SKIP
 //! LOCKED` claims under real concurrency, the unique index behind
@@ -69,11 +72,9 @@ impl Db {
 const ALL: [Capability; 3] = [Capability::Comfyui, Capability::Ffmpeg, Capability::Chrome];
 const NO_GPU: [Capability; 2] = [Capability::Ffmpeg, Capability::Chrome];
 
-async fn database() -> Option<Db> {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("TEST_DATABASE_URL is not set: skipping the Postgres suite");
-        return None;
-    };
+async fn database() -> Db {
+    let url = std::env::var("TEST_DATABASE_URL")
+        .expect("TEST_DATABASE_URL must point at a Postgres database (run with --ignored)");
     let schema = format!("t_{}", Uuid::new_v4().simple());
     let admin_pool = postgres::connect(&url, 1).await.expect("connect");
     admin_pool
@@ -109,14 +110,14 @@ async fn database() -> Option<Db> {
         entropy: Arc::new(OsEntropy),
         settings: Settings::default(),
     };
-    Some(Db {
+    Db {
         pipeline,
         pool,
         objects,
         clock,
         admin_pool,
         schema,
-    })
+    }
 }
 
 fn generated() -> SceneInput {
@@ -182,6 +183,15 @@ impl Db {
     }
 
     async fn claim(&self, worker: &Worker, caps: &[Capability]) -> Option<ClaimedTask> {
+        self.claim_keyed(worker, caps, None).await
+    }
+
+    async fn claim_keyed(
+        &self,
+        worker: &Worker,
+        caps: &[Capability],
+        claim_key: Option<&str>,
+    ) -> Option<ClaimedTask> {
         self.pipeline
             .claim_task(
                 worker,
@@ -192,6 +202,7 @@ impl Db {
                         state: WorkerState::Online,
                     },
                     wait_s: 0,
+                    claim_key: claim_key.map(str::to_string),
                 },
             )
             .await
@@ -209,7 +220,7 @@ impl Db {
             .collect();
         let meta = (claimed.task.kind != TaskKind::Keyframe).then(|| json!({"duration_s": 4.0}));
         self.pipeline
-            .complete_task(worker, claimed.task.id, outputs, meta)
+            .complete_task(worker, claimed.task.id, None, outputs, meta)
             .await
     }
 
@@ -224,8 +235,9 @@ impl Db {
 }
 
 #[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
 async fn a_video_walks_every_gate_on_postgres() {
-    let Some(db) = database().await else { return };
+    let db = database().await;
     let worker = db.worker().await;
     let project = db
         .submitted(vec![generated(), generated(), text_card()])
@@ -260,8 +272,9 @@ async fn a_video_walks_every_gate_on_postgres() {
 }
 
 #[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
 async fn concurrent_claims_never_lease_a_task_twice() {
-    let Some(db) = database().await else { return };
+    let db = database().await;
     let scenes: Vec<SceneInput> = (0..12).map(|_| generated()).collect();
     db.submitted(scenes).await;
 
@@ -282,6 +295,7 @@ async fn concurrent_claims_never_lease_a_task_twice() {
                                 state: WorkerState::Online,
                             },
                             wait_s: 0,
+                            claim_key: None,
                         },
                     )
                     .await
@@ -307,8 +321,9 @@ async fn concurrent_claims_never_lease_a_task_twice() {
 }
 
 #[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
 async fn capabilities_decide_which_tasks_a_claim_can_see() {
-    let Some(db) = database().await else { return };
+    let db = database().await;
     db.submitted(vec![generated(), text_card()]).await;
     let worker = db.worker().await;
 
@@ -322,8 +337,9 @@ async fn capabilities_decide_which_tasks_a_claim_can_see() {
 }
 
 #[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
 async fn expired_leases_are_reclaimed_then_failed_after_the_last_attempt() {
-    let Some(db) = database().await else { return };
+    let db = database().await;
     let project = db.submitted(vec![text_card()]).await;
     let slow = db.worker().await;
     let fast = db.worker().await;
@@ -354,8 +370,105 @@ async fn expired_leases_are_reclaimed_then_failed_after_the_last_attempt() {
 }
 
 #[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
+async fn a_stale_attempt_of_the_same_worker_is_fenced_in_sql() {
+    let db = database().await;
+    db.submitted(vec![text_card()]).await;
+    let worker = db.worker().await;
+
+    let first = db.claim(&worker, &NO_GPU).await.unwrap();
+    db.clock.advance(LEASE_SECS + 1);
+    let second = db.claim(&worker, &NO_GPU).await.unwrap();
+    assert_eq!((first.task.attempts, second.task.attempts), (1, 2));
+    let id = second.task.id;
+
+    assert!(matches!(
+        db.pipeline
+            .task_heartbeat(&worker, id, Some(1), 0.9, Some("stale"), None)
+            .await,
+        Err(AppError::LeaseLost(_))
+    ));
+    assert!(matches!(
+        db.pipeline
+            .fail_task(&worker, id, Some(1), "stale crash", false)
+            .await,
+        Err(AppError::LeaseLost(_))
+    ));
+    let (status, attempts, stage): (String, i32, Option<String>) =
+        sqlx::query_as("SELECT status, attempts, stage FROM tasks WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), attempts, stage), ("leased", 2, None));
+
+    db.pipeline
+        .task_heartbeat(&worker, id, Some(2), 0.5, Some("fresh"), None)
+        .await
+        .unwrap();
+    assert!(
+        !db.pipeline
+            .fail_task(&worker, id, Some(2), "boom", false)
+            .await
+            .unwrap()
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
+async fn revoking_a_worker_never_grants_a_fourth_attempt_on_postgres() {
+    let db = database().await;
+    let project = db.submitted(vec![text_card()]).await;
+    let doomed = db.worker().await;
+    let other = db.worker().await;
+
+    for _ in 1..MAX_ATTEMPTS {
+        db.claim(&other, &NO_GPU).await.unwrap();
+        db.clock.advance(LEASE_SECS + 1);
+    }
+    let last = db.claim(&doomed, &NO_GPU).await.unwrap();
+    assert_eq!(last.task.attempts, MAX_ATTEMPTS);
+    db.pipeline.revoke_worker("alice", doomed.id).await.unwrap();
+
+    assert!(db.claim(&other, &NO_GPU).await.is_none());
+    let (status, attempts): (String, i32) =
+        sqlx::query_as("SELECT status, attempts FROM tasks WHERE id = $1")
+            .bind(last.task.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), attempts), ("failed", MAX_ATTEMPTS));
+    let project = db.pipeline.get_project(project.project.id).await.unwrap();
+    let scene = &project.render.unwrap().scenes[0];
+    assert_eq!(scene.keyframe.status, MediaStatus::Failed);
+    assert_eq!(scene.keyframe.error.as_deref(), Some("attempts exhausted"));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
+async fn a_retried_claim_returns_the_same_lease_on_postgres() {
+    let db = database().await;
+    db.submitted(vec![generated(), generated()]).await;
+    let worker = db.worker().await;
+
+    let first = db.claim_keyed(&worker, &ALL, Some("call-1")).await.unwrap();
+    db.clock.advance(30);
+    let retry = db.claim_keyed(&worker, &ALL, Some("call-1")).await.unwrap();
+    assert_eq!(retry.task.id, first.task.id);
+    assert_eq!(retry.task.attempts, 1, "the retry burns no attempt");
+    assert!(retry.task.lease_expires_at > first.task.lease_expires_at);
+
+    let next = db.claim_keyed(&worker, &ALL, Some("call-2")).await.unwrap();
+    assert_ne!(next.task.id, first.task.id);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
 async fn the_database_allows_one_active_task_per_scene_and_kind() {
-    let Some(db) = database().await else { return };
+    let db = database().await;
     db.submitted(vec![text_card()]).await;
     let duplicate = sqlx::query(
         "INSERT INTO tasks (id, project_id, scene_id, kind, requires, priority, input) \
@@ -373,8 +486,9 @@ async fn the_database_allows_one_active_task_per_scene_and_kind() {
 }
 
 #[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
 async fn a_stale_version_rolls_everything_back() {
-    let Some(db) = database().await else { return };
+    let db = database().await;
     let project = db.project(Format::Video, vec![generated()]).await;
     let id = project.project.id;
     let before = db.pipeline.get_project(id).await.unwrap();
@@ -397,8 +511,9 @@ async fn a_stale_version_rolls_everything_back() {
 }
 
 #[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
 async fn revoking_a_worker_requeues_its_tasks_atomically() {
-    let Some(db) = database().await else { return };
+    let db = database().await;
     db.submitted(vec![text_card()]).await;
     let doomed = db.worker().await;
     let other = db.worker().await;

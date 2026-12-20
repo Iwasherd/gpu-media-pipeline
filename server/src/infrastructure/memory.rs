@@ -22,7 +22,7 @@ use crate::application::ports::{
 use crate::domain::asset::Asset;
 use crate::domain::board::SceneRender;
 use crate::domain::project::{Project, ProjectEvent, Scene};
-use crate::domain::queue::{MAX_ATTEMPTS, Task, next_stage_code};
+use crate::domain::queue::{LEASE_SECS, MAX_ATTEMPTS, Task, next_stage_code};
 use crate::domain::types::{Capability, StageCode, TaskKind, TaskStatus, WorkerState};
 use crate::domain::worker::Worker;
 
@@ -34,6 +34,8 @@ struct State {
     tasks: Vec<Task>,
     assets: Vec<(Asset, bool)>,
     workers: HashMap<Uuid, Worker>,
+    /// The idempotency key each task was last leased with (`claim`).
+    claim_keys: HashMap<Uuid, String>,
 }
 
 #[derive(Default)]
@@ -76,10 +78,10 @@ fn violates_one_active(tasks: &[Task], candidate: &Task) -> bool {
 }
 
 fn claimable(task: &Task, capabilities: &[Capability], now: DateTime<Utc>) -> bool {
-    let free = task.status == TaskStatus::Queued
-        || (task.status == TaskStatus::Leased
-            && task.attempts < MAX_ATTEMPTS
-            && task.lease_expires_at.is_some_and(|at| at < now));
+    let free = task.attempts < MAX_ATTEMPTS
+        && (task.status == TaskStatus::Queued
+            || (task.status == TaskStatus::Leased
+                && task.lease_expires_at.is_some_and(|at| at < now)));
     free && task.requires.iter().all(|c| capabilities.contains(c))
 }
 
@@ -309,8 +311,30 @@ impl RenderRepository for MemoryStore {
         worker_id: Uuid,
         capabilities: &[Capability],
         now: DateTime<Utc>,
+        claim_key: Option<&str>,
     ) -> RepoResult<Option<Task>> {
         let mut state = self.lock();
+        if let Some(key) = claim_key {
+            let resumed = state
+                .tasks
+                .iter()
+                .find(|task| {
+                    task.is_held_by(worker_id)
+                        && !task.lease_expired(now)
+                        && state.claim_keys.get(&task.id).map(String::as_str) == Some(key)
+                })
+                .map(|task| task.id);
+            if let Some(id) = resumed {
+                let task = state
+                    .tasks
+                    .iter_mut()
+                    .find(|task| task.id == id)
+                    .ok_or_else(|| other("claimed task vanished"))?;
+                task.lease_expires_at = Some(now + chrono::Duration::seconds(LEASE_SECS));
+                task.updated_at = now;
+                return Ok(Some(task.clone()));
+            }
+        }
         let next = state
             .tasks
             .iter()
@@ -326,15 +350,20 @@ impl RenderRepository for MemoryStore {
             .find(|task| task.id == id)
             .ok_or_else(|| other("claimed task vanished"))?;
         task.lease(worker_id, now);
-        Ok(Some(task.clone()))
+        let leased = task.clone();
+        match claim_key {
+            Some(key) => state.claim_keys.insert(id, key.to_string()),
+            None => state.claim_keys.remove(&id),
+        };
+        Ok(Some(leased))
     }
 
-    async fn exhausted_leases(&self, now: DateTime<Utc>) -> RepoResult<Vec<Task>> {
+    async fn exhausted_tasks(&self, now: DateTime<Utc>) -> RepoResult<Vec<Task>> {
         Ok(self
             .lock()
             .tasks
             .iter()
-            .filter(|task| task.lease_expired(now) && task.attempts >= MAX_ATTEMPTS)
+            .filter(|task| task.attempts_exhausted(now))
             .cloned()
             .collect())
     }
@@ -347,6 +376,7 @@ impl RenderRepository for MemoryStore {
         &self,
         id: Uuid,
         worker_id: Uuid,
+        attempt: Option<i32>,
         progress: f64,
         stage: Option<&str>,
         stage_code: Option<StageCode>,
@@ -357,7 +387,7 @@ impl RenderRepository for MemoryStore {
         let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) else {
             return Ok(TaskHeartbeat::NotFound);
         };
-        if !task.is_held_by(worker_id) {
+        if !task.is_held_by_attempt(worker_id, attempt) {
             return Ok(TaskHeartbeat::LeaseLost);
         }
         task.stage_code = next_stage_code(task.stage_code, stage, stage_code);

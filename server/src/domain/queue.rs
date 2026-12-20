@@ -28,6 +28,11 @@ pub const STAGE_MAX_CHARS: usize = 80;
 pub const MAX_WAIT_S: u64 = 25;
 pub const FPS: u32 = 30;
 pub const LEASE_EXPIRED_ERROR: &str = "lease expired";
+/// A requeued task (for example after a worker was revoked) that already used
+/// every attempt fails with this instead of being handed out a fourth time.
+pub const ATTEMPTS_EXHAUSTED_ERROR: &str = "attempts exhausted";
+/// The longest claim idempotency key a worker may send.
+pub const CLAIM_KEY_MAX_CHARS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Canvas {
@@ -163,8 +168,24 @@ impl Task {
         self.status == TaskStatus::Leased && self.worker_id == Some(worker_id)
     }
 
+    /// Like [`Task::is_held_by`], fenced by the attempt: a worker that sends
+    /// the attempt number of its claim only holds that attempt. A stale
+    /// process of an earlier attempt that shares the worker token therefore
+    /// cannot heartbeat, complete or fail the next attempt. `None` skips the
+    /// fence (workers from before the fence existed).
+    pub fn is_held_by_attempt(&self, worker_id: Uuid, attempt: Option<i32>) -> bool {
+        self.is_held_by(worker_id) && attempt.is_none_or(|attempt| attempt == self.attempts)
+    }
+
     pub fn lease_expired(&self, now: DateTime<Utc>) -> bool {
         self.status == TaskStatus::Leased && self.lease_expires_at.is_some_and(|at| at < now)
+    }
+
+    /// All [`MAX_ATTEMPTS`] attempts are used and nobody can still finish the
+    /// task: it is queued again (a revoked worker) or its lease ran out.
+    pub fn attempts_exhausted(&self, now: DateTime<Utc>) -> bool {
+        self.attempts >= MAX_ATTEMPTS
+            && (self.status == TaskStatus::Queued || self.lease_expired(now))
     }
 
     /// The object keys of the current attempt.
@@ -214,6 +235,20 @@ impl Task {
         self.finished_at = Some(now);
         self.updated_at = now;
     }
+}
+
+/// The optional claim idempotency key: trimmed, 1 to [`CLAIM_KEY_MAX_CHARS`]
+/// printable ASCII characters. Empty counts as absent.
+pub fn validate_claim_key(raw: Option<&str>) -> Result<Option<String>, DomainError> {
+    let Some(key) = raw.map(str::trim).filter(|key| !key.is_empty()) else {
+        return Ok(None);
+    };
+    if key.chars().count() > CLAIM_KEY_MAX_CHARS || !key.chars().all(|c| c.is_ascii_graphic()) {
+        return Err(DomainError::validation(format!(
+            "claim_key must be 1 to {CLAIM_KEY_MAX_CHARS} printable ASCII characters"
+        )));
+    }
+    Ok(Some(key.to_string()))
 }
 
 /// `progress` 0 to 1 and `stage` up to 80 characters (trimmed, empty dropped).
@@ -477,6 +512,53 @@ mod tests {
         let second = task.output_keys()["keyframe"].key.clone();
         assert!(second.ends_with("/a2/keyframe.png"));
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn the_attempt_fence_separates_attempts_of_one_worker() {
+        let mut task = task();
+        let worker = Uuid::from_u128(42);
+        task.lease(worker, now());
+        assert!(task.is_held_by_attempt(worker, Some(1)));
+        assert!(task.is_held_by_attempt(worker, None), "no fence sent");
+        task.requeue(now());
+        task.lease(worker, now());
+        assert!(!task.is_held_by_attempt(worker, Some(1)), "stale attempt");
+        assert!(task.is_held_by_attempt(worker, Some(2)));
+        assert!(!task.is_held_by_attempt(Uuid::from_u128(43), Some(2)));
+    }
+
+    #[test]
+    fn a_task_is_exhausted_when_every_attempt_is_used_and_nobody_holds_it() {
+        let mut task = task();
+        let worker = Uuid::from_u128(42);
+        for _ in 0..MAX_ATTEMPTS {
+            task.lease(worker, now());
+        }
+        let later = now() + Duration::seconds(LEASE_SECS + 1);
+        assert!(!task.attempts_exhausted(now()), "the last attempt is live");
+        assert!(task.attempts_exhausted(later), "its lease ran out");
+        task.requeue(now());
+        assert!(
+            task.attempts_exhausted(now()),
+            "queued with no attempt left"
+        );
+        let mut fresh = self::task();
+        fresh.lease(worker, now());
+        fresh.requeue(now());
+        assert!(!fresh.attempts_exhausted(later));
+    }
+
+    #[test]
+    fn claim_keys_are_short_printable_and_optional() {
+        assert_eq!(validate_claim_key(None).unwrap(), None);
+        assert_eq!(validate_claim_key(Some("  ")).unwrap(), None);
+        assert_eq!(
+            validate_claim_key(Some(" abc-123 ")).unwrap().as_deref(),
+            Some("abc-123")
+        );
+        assert!(validate_claim_key(Some(&"x".repeat(65))).is_err());
+        assert!(validate_claim_key(Some("a b")).is_err());
     }
 
     #[test]

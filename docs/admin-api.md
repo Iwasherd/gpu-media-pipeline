@@ -148,7 +148,7 @@ Images and recordings are limited to 200 MiB, audio to 50 MiB.
 |---|---|---|
 | `GET /workers` | | every worker with derived `state`, capabilities, version and `current_task`, plus global `queue` counts |
 | `POST /workers` | `{name}` | registers a worker; the response carries `token` **once** (`201`) |
-| `POST /workers/{id}/revoke` | none | idempotent; the worker's leased tasks go back to `queued` in the same transaction and its token stops working |
+| `POST /workers/{id}/revoke` | none | idempotent; the worker's leased tasks go back to `queued` in the same transaction (attempts kept, so a task that used its last attempt fails on the next claim) and its token stops working |
 
 `state` is `revoked`, else `offline` (no heartbeat for 90 s), else what the
 worker last reported (`online`, `paused`, `gpu_busy`).

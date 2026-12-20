@@ -319,16 +319,41 @@ impl RenderRepository for PgStore {
         worker_id: Uuid,
         capabilities: &[Capability],
         now: DateTime<Utc>,
+        claim_key: Option<&str>,
     ) -> RepoResult<Option<Task>> {
+        let lease_until = now + chrono::Duration::seconds(LEASE_SECS);
+        if let Some(key) = claim_key {
+            // A retried claim whose response was lost: renew and return the
+            // lease the first call took.
+            let resumed = sqlx::query(concat!(
+                "UPDATE tasks SET lease_expires_at = $3, updated_at = $2 \
+                 WHERE id = (SELECT id FROM tasks WHERE worker_id = $1 AND status = 'leased' \
+                             AND claim_key = $4 AND lease_expires_at >= $2 \
+                             ORDER BY updated_at DESC LIMIT 1) \
+                 RETURNING ",
+                task_columns!()
+            ))
+            .bind(worker_id)
+            .bind(now)
+            .bind(lease_until)
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_error)?;
+            if let Some(row) = resumed {
+                return task_from_row(&row).map(Some);
+            }
+        }
         sqlx::query(concat!(
             "WITH next AS (SELECT id FROM tasks \
                WHERE (status = 'queued' \
-                      OR (status = 'leased' AND lease_expires_at < $2 AND attempts < $5)) \
+                      OR (status = 'leased' AND lease_expires_at < $2)) \
+                 AND attempts < $5 \
                  AND requires <@ $3::text[] \
                ORDER BY priority, created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED) \
              UPDATE tasks t SET status = 'leased', worker_id = $1, attempts = t.attempts + 1, \
                lease_expires_at = $4, started_at = COALESCE(t.started_at, $2), progress = 0, \
-               stage = NULL, stage_code = NULL, updated_at = $2 \
+               stage = NULL, stage_code = NULL, claim_key = $6, updated_at = $2 \
              FROM next WHERE t.id = next.id RETURNING ",
             "t.id, t.project_id, t.scene_id, t.kind, t.status, t.requires, t.priority, \
              t.attempts, t.worker_id, t.lease_expires_at, t.progress, t.stage, t.stage_code, \
@@ -338,8 +363,9 @@ impl RenderRepository for PgStore {
         .bind(worker_id)
         .bind(now)
         .bind(capability_names(capabilities))
-        .bind(now + chrono::Duration::seconds(LEASE_SECS))
+        .bind(lease_until)
         .bind(MAX_ATTEMPTS)
+        .bind(claim_key)
         .fetch_optional(&self.pool)
         .await
         .map_err(db_error)?
@@ -348,12 +374,13 @@ impl RenderRepository for PgStore {
         .transpose()
     }
 
-    async fn exhausted_leases(&self, now: DateTime<Utc>) -> RepoResult<Vec<Task>> {
+    async fn exhausted_tasks(&self, now: DateTime<Utc>) -> RepoResult<Vec<Task>> {
         sqlx::query(concat!(
             "SELECT ",
             task_columns!(),
-            " FROM tasks WHERE status = 'leased' AND lease_expires_at < $1 AND attempts >= $2 \
-             ORDER BY lease_expires_at LIMIT 50"
+            " FROM tasks WHERE attempts >= $2 \
+               AND (status = 'queued' OR (status = 'leased' AND lease_expires_at < $1)) \
+             ORDER BY updated_at LIMIT 50"
         ))
         .bind(now)
         .bind(MAX_ATTEMPTS)
@@ -384,6 +411,7 @@ impl RenderRepository for PgStore {
         &self,
         id: Uuid,
         worker_id: Uuid,
+        attempt: Option<i32>,
         progress: f64,
         stage: Option<&str>,
         stage_code: Option<StageCode>,
@@ -398,6 +426,7 @@ impl RenderRepository for PgStore {
                                ELSE COALESCE($7::text, stage_code) END, \
              lease_expires_at = $5, updated_at = $6 \
              WHERE id = $1 AND worker_id = $2 AND status = 'leased' \
+               AND ($8::int IS NULL OR attempts = $8) \
              RETURNING lease_expires_at",
         )
         .bind(id)
@@ -407,6 +436,7 @@ impl RenderRepository for PgStore {
         .bind(lease_until)
         .bind(now)
         .bind(stage_code.map(StageCode::as_str))
+        .bind(attempt)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_error)?;

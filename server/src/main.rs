@@ -22,7 +22,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let address = SocketAddr::from(([0, 0, 0, 0], config.port));
+    let address = SocketAddr::new(config.bind_addr, config.port);
     let listener = match tokio::net::TcpListener::bind(address).await {
         Ok(listener) => listener,
         Err(error) => {

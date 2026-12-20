@@ -15,8 +15,9 @@ use super::error::{AppError, AppResult};
 use super::ports::{QueueCounts, TaskHeartbeat};
 use super::render::RenderActor;
 use crate::domain::queue::{
-    LEASE_EXPIRED_ERROR, LEASE_SECS, MAX_OUTPUT_BYTES, MAX_WAIT_S, TASK_URL_TTL_SECS, Task,
-    parse_stage_code, validate_failure, validate_meta, validate_progress,
+    ATTEMPTS_EXHAUSTED_ERROR, LEASE_EXPIRED_ERROR, LEASE_SECS, MAX_OUTPUT_BYTES, MAX_WAIT_S,
+    TASK_URL_TTL_SECS, Task, parse_stage_code, validate_claim_key, validate_failure, validate_meta,
+    validate_progress,
 };
 use crate::domain::types::{Capability, TaskStatus, WorkerState};
 use crate::domain::worker::{
@@ -37,6 +38,9 @@ pub struct WorkerReport {
 pub struct ClaimInput {
     pub report: WorkerReport,
     pub wait_s: u64,
+    /// Idempotency key of the call: a worker that retries a claim after a
+    /// network error sends the same key and gets the same lease back.
+    pub claim_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +176,7 @@ impl Pipeline {
                 "wait_s must be between 0 and {MAX_WAIT_S}"
             )));
         }
+        let claim_key = validate_claim_key(input.claim_key.as_deref())?;
         let report = input.report;
         let (capabilities, version) = validate_report(
             &report.capabilities,
@@ -188,10 +193,15 @@ impl Pipeline {
             )
             .await?;
         for round in 0..=input.wait_s {
-            self.fail_exhausted_leases().await?;
+            self.fail_exhausted_tasks().await?;
             if let Some(task) = self
                 .render
-                .claim(worker.id, &capabilities, self.clock.now())
+                .claim(
+                    worker.id,
+                    &capabilities,
+                    self.clock.now(),
+                    claim_key.as_deref(),
+                )
                 .await?
             {
                 return match self.presign_task(&task).await {
@@ -215,12 +225,20 @@ impl Pipeline {
         Ok(None)
     }
 
-    /// Expired leases after the last attempt fail permanently ("lease
-    /// expired"), with the usual project reaction.
-    async fn fail_exhausted_leases(&self) -> AppResult<()> {
-        for task in self.render.exhausted_leases(self.clock.now()).await? {
+    /// Tasks with no attempt left that nobody holds fail permanently, with
+    /// the usual project reaction: an expired lease after the last attempt
+    /// ("lease expired"), or a task requeued after the last attempt because
+    /// its worker was revoked ("attempts exhausted"). The cap is never
+    /// exceeded: a fourth attempt is not handed out.
+    async fn fail_exhausted_tasks(&self) -> AppResult<()> {
+        for task in self.render.exhausted_tasks(self.clock.now()).await? {
             let task_id = task.id;
             let holder = task.worker_id.unwrap_or_default();
+            let reason = if task.status == TaskStatus::Queued {
+                ATTEMPTS_EXHAUSTED_ERROR
+            } else {
+                LEASE_EXPIRED_ERROR
+            };
             let result = self
                 .on_board(
                     task.project_id,
@@ -228,12 +246,11 @@ impl Pipeline {
                     Some(task_id),
                     RenderActor::Worker(holder),
                     Box::new(move |board, ctx| {
-                        let still_exhausted = board.task(task_id).is_some_and(|task| {
-                            task.lease_expired(ctx.now)
-                                && task.attempts >= crate::domain::queue::MAX_ATTEMPTS
-                        });
+                        let still_exhausted = board
+                            .task(task_id)
+                            .is_some_and(|task| task.attempts_exhausted(ctx.now));
                         if still_exhausted {
-                            board.fail(task_id, LEASE_EXPIRED_ERROR, false, ctx.now);
+                            board.fail(task_id, reason, false, ctx.now);
                         }
                         Ok(())
                     }),
@@ -286,6 +303,7 @@ impl Pipeline {
         &self,
         worker: &Worker,
         task_id: Uuid,
+        attempt: Option<i32>,
         progress: f64,
         stage: Option<&str>,
         stage_code: Option<&str>,
@@ -299,6 +317,7 @@ impl Pipeline {
             .heartbeat_task(
                 task_id,
                 worker.id,
+                attempt,
                 progress,
                 stage.as_deref(),
                 stage_code,
@@ -317,6 +336,7 @@ impl Pipeline {
         &self,
         worker: &Worker,
         task_id: Uuid,
+        attempt: Option<i32>,
         outputs: BTreeMap<String, String>,
         meta: Option<Value>,
     ) -> AppResult<()> {
@@ -325,10 +345,13 @@ impl Pipeline {
             .get_task(task_id)
             .await?
             .ok_or(AppError::NotFound("task"))?;
-        if task.status == TaskStatus::Done && task.worker_id == Some(worker.id) {
+        if task.status == TaskStatus::Done
+            && task.worker_id == Some(worker.id)
+            && attempt.is_none_or(|attempt| attempt == task.attempts)
+        {
             return Ok(());
         }
-        if !task.is_held_by(worker.id) {
+        if !task.is_held_by_attempt(worker.id, attempt) {
             return Err(lease_lost());
         }
         let expected = task.output_keys();
@@ -380,10 +403,13 @@ impl Pipeline {
                 let Some(current) = board.task(task_id) else {
                     return Err(lease_lost());
                 };
-                if current.status == TaskStatus::Done && current.worker_id == Some(worker_id) {
+                if current.status == TaskStatus::Done
+                    && current.worker_id == Some(worker_id)
+                    && attempt.is_none_or(|attempt| attempt == current.attempts)
+                {
                     return Ok(());
                 }
-                if !current.is_held_by(worker_id) {
+                if !current.is_held_by_attempt(worker_id, attempt) {
                     return Err(lease_lost());
                 }
                 board.complete(task_id, meta, duration_s, ctx)?;
@@ -399,6 +425,7 @@ impl Pipeline {
         &self,
         worker: &Worker,
         task_id: Uuid,
+        attempt: Option<i32>,
         error: &str,
         retryable: bool,
     ) -> AppResult<bool> {
@@ -408,7 +435,7 @@ impl Pipeline {
             .get_task(task_id)
             .await?
             .ok_or(AppError::NotFound("task"))?;
-        if !task.is_held_by(worker.id) {
+        if !task.is_held_by_attempt(worker.id, attempt) {
             return Err(lease_lost());
         }
         let worker_id = worker.id;
@@ -422,7 +449,7 @@ impl Pipeline {
             Box::new(move |board, ctx| {
                 if !board
                     .task(task_id)
-                    .is_some_and(|task| task.is_held_by(worker_id))
+                    .is_some_and(|task| task.is_held_by_attempt(worker_id, attempt))
                 {
                     return Err(lease_lost());
                 }

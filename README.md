@@ -13,7 +13,7 @@ bounded retries, and optimistic concurrency for the reviewers.
   infrastructure, interface), a pure planning aggregate, a Postgres-backed
   leased queue, presigned object storage (S3-compatible or local disk), and an
   in-memory mode that needs nothing installed.
-- **Worker** (`worker/`, Python 3.11, uv): claims tasks over HTTP, renders them
+- **Worker** (`worker/`, Python 3.12, uv): claims tasks over HTTP, renders them
   with ComfyUI (images, image-to-video), ffmpeg and headless Chrome, uploads to
   presigned URLs. It runs on a **CPU mock backend** with no GPU, no model files
   and no network, which is what the tests and the demo use.
@@ -202,16 +202,17 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 
-# The same plus the Postgres suite (concurrent claims, lease expiry, rollbacks)
-TEST_DATABASE_URL=postgres://pipeline:pipeline@127.0.0.1:55432/pipeline cargo test
+# The Postgres suite (concurrent claims, lease expiry, fencing, rollbacks)
+TEST_DATABASE_URL=postgres://pipeline:pipeline@127.0.0.1:55432/pipeline cargo test -- --ignored
 
 # Worker: lint and tests on the CPU mock backend
 cd ../worker
 uv sync && uv run ruff check && uv run pytest
 ```
 
-Without `TEST_DATABASE_URL` the Postgres suite prints a note and passes; each of
-its tests runs in a throwaway schema. The worker tests need no GPU, ComfyUI,
+The Postgres tests are `#[ignore]`d, so a plain `cargo test` lists them as
+ignored instead of passing them; with `--ignored` and no `TEST_DATABASE_URL`
+they fail. Each of them runs in a throwaway schema. The worker tests need no GPU, ComfyUI,
 network or API key; the ones that need ffmpeg or Chrome skip themselves when
 the tool is missing. CI (`.github/workflows/ci.yml`) runs all of this and then
 the demo against a real server and worker.

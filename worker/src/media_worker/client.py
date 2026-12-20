@@ -12,6 +12,7 @@ import json
 import logging
 import random
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -131,8 +132,13 @@ class PipelineClient:
     # ----- protocol calls ------------------------------------------------------------
 
     def claim(self, capabilities: list[str], version: str, wait_s: int, state: str = "online") -> dict[str, Any] | None:
-        """Raw claim body (so the loop can fail a malformed task by id), or None on 204."""
-        body = {"capabilities": capabilities, "version": version, "wait_s": wait_s, "state": state}
+        """Raw claim body (so the loop can fail a malformed task by id), or None on 204.
+
+        The body carries a fresh `claim_key`, and `_request` resends the same body on a retry, so a
+        claim whose response was lost returns the lease it already took instead of leasing (and
+        spending an attempt on) another task.
+        """
+        body = {"capabilities": capabilities, "version": version, "wait_s": wait_s, "state": state, "claim_key": uuid.uuid4().hex}
         response = self._request("POST", "/claim", body, timeout=wait_s + 15.0)
         if response.status_code == 204 or not response.content:
             return None
@@ -150,8 +156,12 @@ class PipelineClient:
     def heartbeat(self, capabilities: list[str], version: str, state: str) -> None:
         self._request("POST", "/heartbeat", {"capabilities": capabilities, "version": version, "state": state})
 
-    def task_heartbeat(self, task_id: str, progress: float, stage: str, stage_code: str | None = None) -> str | None:
-        body = {"progress": round(min(1.0, max(0.0, progress)), 4), "stage": truncate(stage, MAX_STAGE_CHARS)}
+    def task_heartbeat(
+        self, task_id: str, progress: float, stage: str, stage_code: str | None = None, *, attempt: int | None = None
+    ) -> str | None:
+        body: dict[str, Any] = {"progress": round(min(1.0, max(0.0, progress)), 4), "stage": truncate(stage, MAX_STAGE_CHARS)}
+        if attempt is not None:
+            body["attempt"] = attempt
         if stage_code is not None:
             body["stage_code"] = require_stage_code(stage_code)
         response = self._request("POST", f"/tasks/{task_id}/heartbeat", body)
@@ -160,14 +170,18 @@ class PipelineClient:
         except ValueError:
             return None
 
-    def complete(self, task_id: str, outputs: dict[str, str], meta: dict[str, Any] | None = None) -> None:
+    def complete(self, task_id: str, outputs: dict[str, str], meta: dict[str, Any] | None = None, *, attempt: int | None = None) -> None:
         body: dict[str, Any] = {"outputs": outputs}
+        if attempt is not None:
+            body["attempt"] = attempt
         if meta:
             body["meta"] = meta
         self._request("POST", f"/tasks/{task_id}/complete", body)
 
-    def fail(self, task_id: str, error: str, retryable: bool) -> bool:
-        body = {"error": truncate(error.strip() or "unknown error", MAX_ERROR_CHARS), "retryable": retryable}
+    def fail(self, task_id: str, error: str, retryable: bool, *, attempt: int | None = None) -> bool:
+        body: dict[str, Any] = {"error": truncate(error.strip() or "unknown error", MAX_ERROR_CHARS), "retryable": retryable}
+        if attempt is not None:
+            body["attempt"] = attempt
         response = self._request("POST", f"/tasks/{task_id}/fail", body)
         try:
             return bool(response.json().get("requeued"))

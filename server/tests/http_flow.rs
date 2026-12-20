@@ -596,3 +596,65 @@ async fn revoking_a_worker_over_http_locks_it_out() {
     assert_eq!(listed["workers"][0]["state"], "revoked");
     assert!(listed["workers"][0].get("token").is_none());
 }
+
+#[tokio::test]
+async fn the_attempt_fence_and_the_claim_key_work_over_http() {
+    let api = api().await;
+    let token = new_worker(&api).await;
+    let created = api
+        .admin(
+            Method::POST,
+            "/projects",
+            Some(json!({"title": "Demo", "format": "slides", "scenes": scenes()})),
+        )
+        .await
+        .json();
+    let id = created["id"].as_str().unwrap();
+    api.admin(
+        Method::POST,
+        &format!("/projects/{id}/submit"),
+        Some(json!({"version": 1})),
+    )
+    .await;
+    let claim_body = |key: &str| {
+        json!({"capabilities": ["comfyui", "ffmpeg", "chrome"], "version": "t",
+               "wait_s": 0, "state": "online", "claim_key": key})
+    };
+
+    // A retried claim (lost response) returns the same task and attempt.
+    let first = api.worker(&token, "/claim", claim_body("call-1")).await;
+    assert_eq!(first.status, StatusCode::OK);
+    let retry = api.worker(&token, "/claim", claim_body("call-1")).await;
+    assert_eq!(retry.json()["id"], first.json()["id"]);
+    assert_eq!(retry.json()["attempt"], 1);
+    let bad_key = api.worker(&token, "/claim", claim_body("a b")).await;
+    assert_eq!(bad_key.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // A heartbeat that names another attempt is fenced; the right one works.
+    let task_id = first.json()["id"].as_str().unwrap().to_string();
+    let stale = api
+        .worker(
+            &token,
+            &format!("/tasks/{task_id}/heartbeat"),
+            json!({"progress": 0.1, "attempt": 7}),
+        )
+        .await;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    assert_eq!(stale.code(), "lease_lost");
+    let stale_fail = api
+        .worker(
+            &token,
+            &format!("/tasks/{task_id}/fail"),
+            json!({"error": "stale", "retryable": false, "attempt": 7}),
+        )
+        .await;
+    assert_eq!(stale_fail.status, StatusCode::CONFLICT);
+    let beat = api
+        .worker(
+            &token,
+            &format!("/tasks/{task_id}/heartbeat"),
+            json!({"progress": 0.1, "attempt": 1}),
+        )
+        .await;
+    assert_eq!(beat.status, StatusCode::OK);
+}

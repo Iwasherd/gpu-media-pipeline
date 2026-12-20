@@ -394,6 +394,7 @@ pub async fn worker_claim(
             ClaimInput {
                 report: report(body.report),
                 wait_s: body.wait_s,
+                claim_key: body.claim_key,
             },
         )
         .await?;
@@ -414,6 +415,7 @@ pub async fn task_heartbeat(
         .task_heartbeat(
             &worker,
             task_id,
+            body.attempt,
             body.progress,
             body.stage.as_deref(),
             body.stage_code.as_deref(),
@@ -430,7 +432,7 @@ pub async fn task_complete(
 ) -> ApiResult<StatusCode> {
     state
         .pipeline
-        .complete_task(&worker, task_id, body.outputs, body.meta)
+        .complete_task(&worker, task_id, body.attempt, body.outputs, body.meta)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -443,7 +445,7 @@ pub async fn task_fail(
 ) -> ApiResult<Json<FailResponse>> {
     let requeued = state
         .pipeline
-        .fail_task(&worker, task_id, &body.error, body.retryable)
+        .fail_task(&worker, task_id, body.attempt, &body.error, body.retryable)
         .await?;
     Ok(Json(FailResponse { requeued }))
 }

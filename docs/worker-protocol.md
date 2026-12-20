@@ -92,8 +92,15 @@ All bodies are JSON.
 
 ```json
 { "capabilities": ["comfyui", "ffmpeg", "chrome"], "version": "0.1.0",
-  "wait_s": 20, "state": "online" }
+  "wait_s": 20, "state": "online", "claim_key": "3f2a..." }
 ```
+
+- `claim_key` is optional: 1 to 64 printable ASCII characters, new for every
+  call and repeated unchanged when the same call is retried after a network
+  error. If this worker already holds a live lease taken with that key, the
+  server renews it and returns the same task and attempt instead of leasing
+  another task. Without it a lost response orphans the lease for 180 s and
+  costs an attempt.
 
 - `wait_s` is 0 to 25. This is a long poll: the server re-checks about once a
   second until a task is claimable or the time is up. Callers must allow more
@@ -103,13 +110,14 @@ All bodies are JSON.
 - Every claim is also a heartbeat: it records `capabilities`, `version`,
   `state` and `last_heartbeat_at`.
 - Claimable means `queued`, or `leased` with an expired lease (crash
-  recovery, no sweeper process). Claiming sets `leased`, the worker id,
+  recovery, no sweeper process), and in both cases fewer than 3 attempts used. Claiming sets `leased`, the worker id,
   `attempts += 1`, `lease_expires_at = now + 180 s`, `progress = 0`, and takes
   the row with `FOR UPDATE SKIP LOCKED`, so concurrent claimers never block
   each other and never get the same task.
-- An expired lease that already used its third attempt is not handed out
-  again. The next claim marks it `failed` with the error `lease expired` and
-  the project reacts as for any failed task.
+- A task that already used its third attempt is not handed out again, whether
+  its lease expired or it was requeued because its worker was revoked. The
+  next claim marks it `failed` with the error `lease expired` or
+  `attempts exhausted` and the project reacts as for any failed task.
 - `204` with no body when nothing was claimable within `wait_s`.
 - `200`:
 
@@ -186,8 +194,13 @@ worker counts as online while its last heartbeat or claim is younger than 90 s.
 ### `POST /api/worker/tasks/{id}/heartbeat`
 
 ```json
-{ "progress": 0.42, "stage": "wan i2v 3/4", "stage_code": "clip" }
+{ "attempt": 1, "progress": 0.42, "stage": "wan i2v 3/4", "stage_code": "clip" }
 ```
+
+`attempt` (optional, here and in `complete` and `fail`) is the `attempt` of the
+claim. When present it must equal the task's current attempt, otherwise the
+call is `409 lease_lost`. A stale process of an earlier attempt that shares the
+worker token cannot touch a newer attempt. Workers always send it.
 
 `progress` is 0 to 1, `stage` is at most 80 characters, `stage_code` is
 optional. Answers `200 {"lease_expires_at": "RFC3339"}` and extends the lease
@@ -221,7 +234,7 @@ know.
 ### `POST /api/worker/tasks/{id}/complete`
 
 ```json
-{ "outputs": { "keyframe": "pipeline/renders/.../a1/keyframe.png" },
+{ "attempt": 1, "outputs": { "keyframe": "pipeline/renders/.../a1/keyframe.png" },
   "meta": { "duration_s": 3.52, "width": 1080, "height": 1920, "render_s": 41.7 } }
 ```
 
@@ -244,7 +257,7 @@ Answers `204`.
 
 ### `POST /api/worker/tasks/{id}/fail`
 
-`{ "error": "out of memory at sampling", "retryable": true }`. `error` is 1 to
+`{ "attempt": 1, "error": "out of memory at sampling", "retryable": true }`. `error` is 1 to
 2000 characters (stored truncated). Answers `200 {"requeued": true|false}`.
 
 - `retryable` and fewer than 3 attempts: back to `queued`, worker cleared.

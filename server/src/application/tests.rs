@@ -155,6 +155,16 @@ impl Harness {
         capabilities: &[Capability],
         state: WorkerState,
     ) -> Option<ClaimedTask> {
+        self.claim_keyed(worker, capabilities, state, None).await
+    }
+
+    async fn claim_keyed(
+        &self,
+        worker: &Worker,
+        capabilities: &[Capability],
+        state: WorkerState,
+        claim_key: Option<&str>,
+    ) -> Option<ClaimedTask> {
         self.pipeline
             .claim_task(
                 worker,
@@ -165,6 +175,7 @@ impl Harness {
                         state,
                     },
                     wait_s: 0,
+                    claim_key: claim_key.map(str::to_string),
                 },
             )
             .await
@@ -179,7 +190,7 @@ impl Harness {
             _ => Some(json!({"duration_s": 4.0})),
         };
         self.pipeline
-            .complete_task(worker, claimed.task.id, outputs, meta)
+            .complete_task(worker, claimed.task.id, None, outputs, meta)
             .await
     }
 
@@ -355,7 +366,7 @@ async fn an_expired_lease_is_reclaimed_by_another_worker() {
     // The slow worker lost the lease: heartbeat and result are refused.
     assert!(matches!(
         h.pipeline
-            .task_heartbeat(&slow, first.task.id, 0.5, None, None)
+            .task_heartbeat(&slow, first.task.id, None, 0.5, None, None)
             .await,
         Err(AppError::LeaseLost(_))
     ));
@@ -385,6 +396,7 @@ async fn heartbeats_keep_a_slow_task_leased() {
             .task_heartbeat(
                 &slow,
                 claimed.task.id,
+                None,
                 0.4,
                 Some("working"),
                 Some("prepare"),
@@ -443,7 +455,7 @@ async fn retryable_failures_requeue_until_the_attempts_run_out() {
         assert_eq!(claimed.task.attempts, attempt);
         let requeued = h
             .pipeline
-            .fail_task(&worker, claimed.task.id, "out of memory", true)
+            .fail_task(&worker, claimed.task.id, None, "out of memory", true)
             .await
             .unwrap();
         assert_eq!(requeued, attempt < MAX_ATTEMPTS, "attempt {attempt}");
@@ -470,7 +482,7 @@ async fn a_permanent_failure_is_not_retried() {
     let claimed = h.claim(&worker, &NO_GPU).await.unwrap();
     let requeued = h
         .pipeline
-        .fail_task(&worker, claimed.task.id, "invalid input", false)
+        .fail_task(&worker, claimed.task.id, None, "invalid input", false)
         .await
         .unwrap();
     assert!(!requeued);
@@ -511,7 +523,7 @@ async fn completion_needs_the_assigned_outputs_in_storage() {
     let missing = BTreeMap::new();
     assert!(matches!(
         h.pipeline
-            .complete_task(&worker, claimed.task.id, missing, None)
+            .complete_task(&worker, claimed.task.id, None, missing, None)
             .await,
         Err(AppError::OutputMissing(_))
     ));
@@ -519,7 +531,7 @@ async fn completion_needs_the_assigned_outputs_in_storage() {
     let outputs = BTreeMap::from([("keyframe".to_string(), key.clone())]);
     assert!(matches!(
         h.pipeline
-            .complete_task(&worker, claimed.task.id, outputs.clone(), None)
+            .complete_task(&worker, claimed.task.id, None, outputs.clone(), None)
             .await,
         Err(AppError::OutputMissing(_))
     ));
@@ -527,7 +539,7 @@ async fn completion_needs_the_assigned_outputs_in_storage() {
     let forged = BTreeMap::from([("keyframe".to_string(), "pipeline/other.png".to_string())]);
     assert!(matches!(
         h.pipeline
-            .complete_task(&worker, claimed.task.id, forged, None)
+            .complete_task(&worker, claimed.task.id, None, forged, None)
             .await,
         Err(AppError::OutputMissing(_))
     ));
@@ -535,13 +547,13 @@ async fn completion_needs_the_assigned_outputs_in_storage() {
     let extra = BTreeMap::from([("clip".to_string(), key.clone())]);
     assert!(matches!(
         h.pipeline
-            .complete_task(&worker, claimed.task.id, extra, None)
+            .complete_task(&worker, claimed.task.id, None, extra, None)
             .await,
         Err(AppError::Validation(_))
     ));
     h.objects.put(&key, 10);
     h.pipeline
-        .complete_task(&worker, claimed.task.id, outputs, None)
+        .complete_task(&worker, claimed.task.id, None, outputs, None)
         .await
         .unwrap();
 }
@@ -567,7 +579,7 @@ async fn clips_need_a_duration() {
     let outputs = h.upload_outputs(&claimed);
     assert!(matches!(
         h.pipeline
-            .complete_task(&worker, claimed.task.id, outputs, None)
+            .complete_task(&worker, claimed.task.id, None, outputs, None)
             .await,
         Err(AppError::Validation(_))
     ));
@@ -599,6 +611,144 @@ async fn a_revoked_worker_loses_its_task_and_its_access() {
     let (workers, _) = h.pipeline.list_workers().await.unwrap();
     let revoked = workers.iter().find(|w| w.worker.id == doomed.id).unwrap();
     assert_eq!(revoked.state, WorkerState::Revoked);
+}
+
+#[tokio::test]
+async fn a_stale_attempt_of_the_same_worker_cannot_touch_the_next_attempt() {
+    let h = harness();
+    let worker = h.worker("gpu-1").await;
+    let project = h.project(Format::Video).await;
+    h.pipeline
+        .submit_project("alice", project.project.id, 1)
+        .await
+        .unwrap();
+
+    // Attempt 1 hangs; its lease runs out and the same worker (token) leases
+    // attempt 2 while the stale process of attempt 1 is still alive.
+    let first = h.claim(&worker, &NO_GPU).await.unwrap();
+    h.clock.advance(LEASE_SECS + 1);
+    let second = h.claim(&worker, &NO_GPU).await.unwrap();
+    assert_eq!(first.task.id, second.task.id);
+    assert_eq!((first.task.attempts, second.task.attempts), (1, 2));
+    let task_id = second.task.id;
+
+    assert!(matches!(
+        h.pipeline
+            .task_heartbeat(&worker, task_id, Some(1), 0.9, Some("stale"), None)
+            .await,
+        Err(AppError::LeaseLost(_))
+    ));
+    assert!(matches!(
+        h.pipeline
+            .fail_task(&worker, task_id, Some(1), "stale crash", false)
+            .await,
+        Err(AppError::LeaseLost(_))
+    ));
+    let outputs = h.upload_outputs(&first);
+    assert!(matches!(
+        h.pipeline
+            .complete_task(&worker, task_id, Some(1), outputs, None)
+            .await,
+        Err(AppError::LeaseLost(_))
+    ));
+
+    // Attempt 2 is untouched and still works with its own number.
+    let task = h.pipeline.render.get_task(task_id).await.unwrap().unwrap();
+    assert_eq!(task.status, crate::domain::types::TaskStatus::Leased);
+    assert_eq!(task.stage, None, "the stale heartbeat did not land");
+    h.pipeline
+        .task_heartbeat(&worker, task_id, Some(2), 0.5, None, None)
+        .await
+        .unwrap();
+    let outputs = h.upload_outputs(&second);
+    h.pipeline
+        .complete_task(&worker, task_id, Some(2), outputs, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn revoking_a_worker_never_grants_a_fourth_attempt() {
+    let h = harness();
+    let doomed = h.worker("doomed").await;
+    let other = h.worker("other").await;
+    let project = h.project(Format::Video).await;
+    let project = h
+        .pipeline
+        .submit_project("alice", project.project.id, 1)
+        .await
+        .unwrap();
+
+    // Two attempts time out, the third is held by the worker that gets
+    // revoked: the task is queued again with every attempt used.
+    for _ in 1..MAX_ATTEMPTS {
+        h.claim(&other, &NO_GPU).await.unwrap();
+        h.clock.advance(LEASE_SECS + 1);
+    }
+    let last = h.claim(&doomed, &NO_GPU).await.unwrap();
+    assert_eq!(last.task.attempts, MAX_ATTEMPTS);
+    h.pipeline.revoke_worker("alice", doomed.id).await.unwrap();
+
+    assert!(
+        h.claim(&other, &NO_GPU).await.is_none(),
+        "no attempt beyond the cap"
+    );
+    let task = h
+        .pipeline
+        .render
+        .get_task(last.task.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.attempts, MAX_ATTEMPTS);
+    assert_eq!(task.status, crate::domain::types::TaskStatus::Failed);
+    let project = h.reload(&project).await;
+    let render = project.render.clone().unwrap();
+    assert!(render.scenes.iter().any(|scene| {
+        scene.keyframe.status == MediaStatus::Failed
+            && scene.keyframe.error.as_deref() == Some("attempts exhausted")
+    }));
+}
+
+#[tokio::test]
+async fn a_retried_claim_returns_the_same_lease() {
+    let h = harness();
+    let worker = h.worker("gpu-1").await;
+    let project = h.project(Format::Video).await;
+    h.pipeline
+        .submit_project("alice", project.project.id, 1)
+        .await
+        .unwrap();
+
+    let first = h
+        .claim_keyed(&worker, &ALL, WorkerState::Online, Some("call-1"))
+        .await
+        .unwrap();
+    // The response was lost; the worker repeats the call with the same key.
+    h.clock.advance(30);
+    let retry = h
+        .claim_keyed(&worker, &ALL, WorkerState::Online, Some("call-1"))
+        .await
+        .unwrap();
+    assert_eq!(retry.task.id, first.task.id);
+    assert_eq!(retry.task.attempts, 1, "the retry burns no attempt");
+    assert_eq!(retry.outputs["keyframe"].key, first.outputs["keyframe"].key);
+    assert!(retry.task.lease_expires_at > first.task.lease_expires_at);
+
+    // A new call (new key) is a new claim and gets the next task.
+    let next = h
+        .claim_keyed(&worker, &ALL, WorkerState::Online, Some("call-2"))
+        .await
+        .unwrap();
+    assert_ne!(next.task.id, first.task.id);
+    // Another worker cannot resume the lease with the same key.
+    let other = h.worker("gpu-2").await;
+    let theirs = h
+        .claim_keyed(&other, &ALL, WorkerState::Online, Some("call-1"))
+        .await
+        .unwrap();
+    assert_ne!(theirs.task.id, first.task.id);
+    assert_ne!(theirs.task.id, next.task.id);
 }
 
 #[tokio::test]
@@ -650,6 +800,7 @@ async fn claims_validate_the_wait_and_return_nothing_when_idle() {
                     state: WorkerState::Online,
                 },
                 wait_s: 3600,
+                claim_key: None,
             },
         )
         .await;
@@ -666,6 +817,7 @@ async fn claims_validate_the_wait_and_return_nothing_when_idle() {
                     state: WorkerState::Revoked,
                 },
                 wait_s: 0,
+                claim_key: None,
             },
         )
         .await;

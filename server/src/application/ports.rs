@@ -184,25 +184,34 @@ pub trait RenderRepository: Send + Sync {
     /// Render rows plus the active tasks and the latest compose, for reads.
     async fn snapshot(&self, project_id: Uuid) -> RepoResult<(Vec<SceneRender>, Vec<Task>)>;
     /// Leases the first claimable task whose requirements `capabilities`
-    /// cover: `queued`, or `leased` with an expired lease and fewer than
-    /// `MAX_ATTEMPTS` attempts. Priority, then age. Skips rows locked by
-    /// concurrent claims.
+    /// cover: `queued`, or `leased` with an expired lease, in both cases with
+    /// fewer than `MAX_ATTEMPTS` attempts used. Priority, then age. Skips rows
+    /// locked by concurrent claims.
+    ///
+    /// `claim_key` makes a retried claim idempotent: when `worker_id` already
+    /// holds a live lease that was taken with the same key (the response was
+    /// lost), that lease is renewed and returned instead of leasing another
+    /// task and burning an attempt.
     async fn claim(
         &self,
         worker_id: Uuid,
         capabilities: &[Capability],
         now: DateTime<Utc>,
+        claim_key: Option<&str>,
     ) -> RepoResult<Option<Task>>;
-    /// Leased tasks whose lease expired after the last allowed attempt.
-    async fn exhausted_leases(&self, now: DateTime<Utc>) -> RepoResult<Vec<Task>>;
+    /// Tasks nobody can finish with no attempt left: leased with an expired
+    /// lease, or queued again (a revoked worker) after the last attempt.
+    async fn exhausted_tasks(&self, now: DateTime<Utc>) -> RepoResult<Vec<Task>>;
     async fn get_task(&self, id: Uuid) -> RepoResult<Option<Task>>;
-    /// Stores progress and extends the lease when `worker_id` holds it. The
-    /// stage code follows `domain::queue::next_stage_code`.
+    /// Stores progress and extends the lease when `worker_id` holds it (and,
+    /// when `attempt` is given, holds that attempt). The stage code follows
+    /// `domain::queue::next_stage_code`.
     #[allow(clippy::too_many_arguments)]
     async fn heartbeat_task(
         &self,
         id: Uuid,
         worker_id: Uuid,
+        attempt: Option<i32>,
         progress: f64,
         stage: Option<&str>,
         stage_code: Option<StageCode>,
@@ -239,7 +248,7 @@ pub trait WorkerRepository: Send + Sync {
         now: DateTime<Utc>,
     ) -> RepoResult<()>;
     /// Idempotent. In the same transaction the worker's leased tasks go back
-    /// to `queued` (attempts kept). `None` for an unknown worker.
+    /// to `queued` (attempts kept, so the cap still applies). `None` for an unknown worker.
     async fn revoke(&self, id: Uuid, actor: &str, now: DateTime<Utc>)
     -> RepoResult<Option<Worker>>;
 }

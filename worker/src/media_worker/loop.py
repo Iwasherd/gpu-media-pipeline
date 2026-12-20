@@ -62,9 +62,11 @@ PAUSED_POLL_S = 5.0
 class ApiClient(Protocol):
     def claim(self, capabilities: list[str], version: str, wait_s: int, state: str = "online") -> dict[str, Any] | None: ...
     def heartbeat(self, capabilities: list[str], version: str, state: str) -> None: ...
-    def task_heartbeat(self, task_id: str, progress: float, stage: str, stage_code: str | None = None) -> str | None: ...
-    def complete(self, task_id: str, outputs: dict[str, str], meta: dict[str, Any] | None = None) -> None: ...
-    def fail(self, task_id: str, error: str, retryable: bool) -> bool: ...
+    def task_heartbeat(
+        self, task_id: str, progress: float, stage: str, stage_code: str | None = None, *, attempt: int | None = None
+    ) -> str | None: ...
+    def complete(self, task_id: str, outputs: dict[str, str], meta: dict[str, Any] | None = None, *, attempt: int | None = None) -> None: ...
+    def fail(self, task_id: str, error: str, retryable: bool, *, attempt: int | None = None) -> bool: ...
     def download(self, url: str, dest: Path, *, check_abort: Callable[[], None] | None = None) -> Path: ...
     def upload(self, url: str, path: Path, content_type: str, *, check_abort: Callable[[], None] | None = None) -> None: ...
 
@@ -96,9 +98,11 @@ def _jsonable(value: Any) -> bool:
 class TaskReporter:
     """Lease keeper: heartbeats from its own thread and exposes the abort check to the step."""
 
-    def __init__(self, client: ApiClient, task_id: str, *, interval_s: float, stop_event: threading.Event):
+    def __init__(self, client: ApiClient, task_id: str, *, interval_s: float, stop_event: threading.Event, attempt: int | None = None):
         self._client = client
         self._task_id = task_id
+        # Sent with every heartbeat so a stale process of an earlier attempt cannot extend the next one.
+        self._attempt = attempt
         self._interval = interval_s
         self._stop_worker = stop_event
         self._done = threading.Event()
@@ -154,7 +158,7 @@ class TaskReporter:
         """One task heartbeat; marks the task aborted when the lease is gone."""
         progress, stage, stage_code = self.snapshot()
         try:
-            self._client.task_heartbeat(self._task_id, progress, stage, stage_code)
+            self._client.task_heartbeat(self._task_id, progress, stage, stage_code, attempt=self._attempt)
             self.heartbeats += 1
         except (LeaseLost, TaskNotFound) as exc:
             log.warning("task %s: %s, aborting", self._task_id[:8], exc.code)
@@ -265,7 +269,8 @@ class Worker:
         if error is not None or task is None:
             log.error("claimed an invalid task %s: %s", task_id, error)
             if task_id:
-                self._safe_fail(task_id, f"invalid task: {error}", False)
+                attempt = raw.get("attempt") if isinstance(raw.get("attempt"), int) else None
+                self._safe_fail(task_id, f"invalid task: {error}", False, attempt)
             return "invalid"
         return self.process(task)
 
@@ -293,7 +298,9 @@ class Worker:
         short = task.id[:8]
         log.info("task %s: %s attempt %d (project %s)", short, task.kind, task.attempt, task.project_id[:8])
         work_dir = self.config.work_dir / safe_name(task.id) / f"a{task.attempt}"
-        reporter = TaskReporter(self.client, task.id, interval_s=self.config.heartbeat_interval_s, stop_event=self.stop_event)
+        reporter = TaskReporter(
+            self.client, task.id, interval_s=self.config.heartbeat_interval_s, stop_event=self.stop_event, attempt=task.attempt
+        )
         reporter.start()
         try:
             if work_dir.exists():
@@ -319,7 +326,7 @@ class Worker:
                 log.warning("task %s: lease lost, work discarded", short)
                 return "aborted"
             log.warning("task %s: aborted (%s)", short, exc.reason)
-            self._safe_fail(task.id, exc.reason, True)
+            self._safe_fail(task.id, exc.reason, True, task.attempt)
             return "aborted"
         except (LeaseLost, TaskNotFound):
             log.warning("task %s: lease lost, work discarded", short)
@@ -332,7 +339,7 @@ class Worker:
                 log.error("task %s failed (%s): %s", short, "retryable" if retryable else "final", message)
             else:
                 log.exception("task %s failed with an unexpected error", short)
-            self._safe_fail(task.id, message, retryable)
+            self._safe_fail(task.id, message, retryable, task.attempt)
             return "failed"
         finally:
             reporter.stop()
@@ -376,16 +383,16 @@ class Worker:
                 self.client.upload(slot.url, result.files[name], slot.content_type, check_abort=reporter.check_abort)
             reporter.check_abort()
             try:
-                self.client.complete(task.id, keys, meta)
+                self.client.complete(task.id, keys, meta, attempt=task.attempt)
                 return
             except OutputMissing as exc:
                 if attempt == 1:
                     raise TransientError(f"complete kept failing with output_missing: {exc.message}") from exc
                 log.warning("task %s: output_missing after upload, uploading again", task.id[:8])
 
-    def _safe_fail(self, task_id: str, message: str, retryable: bool) -> None:
+    def _safe_fail(self, task_id: str, message: str, retryable: bool, attempt: int | None = None) -> None:
         try:
-            requeued = self.client.fail(task_id, message, retryable)
+            requeued = self.client.fail(task_id, message, retryable, attempt=attempt)
             log.info("task %s: reported failure (retryable=%s, requeued=%s)", task_id[:8], retryable, requeued)
         except (LeaseLost, TaskNotFound):
             log.warning("task %s: lease already gone, failure not recorded", task_id[:8])

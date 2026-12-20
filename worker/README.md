@@ -34,7 +34,7 @@ image), `image_card`, `end_card`, `text_card`. Project formats: `video`, `slides
 
 ## Install
 
-Requirements: Python 3.11+, [uv](https://docs.astral.sh/uv/), ffmpeg and ffprobe, Chrome or Chromium. For real
+Requirements: Python 3.12+, [uv](https://docs.astral.sh/uv/), ffmpeg and ffprobe, Chrome or Chromium. For real
 rendering also ComfyUI with the models named in `deploy/worker.example.toml` and an NVIDIA GPU.
 
 ```sh

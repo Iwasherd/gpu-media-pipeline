@@ -47,6 +47,8 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked --all-targets
       - run: cargo test --locked
+      # The Postgres suite is #[ignore]d; run it explicitly against the service.
+      - run: cargo test --locked -- --ignored
 
   worker:
     name: worker (lint, test on the CPU mock backend)

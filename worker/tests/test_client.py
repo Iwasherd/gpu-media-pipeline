@@ -37,8 +37,46 @@ def test_claim_sends_auth_and_body_and_parses_the_task():
     task = make_client(handler).claim_task(["ffmpeg", "chrome"], "0.1.0", 20, "gpu_busy")
     assert seen["url"] == BASE + "/claim"
     assert seen["auth"] == f"Worker {TOKEN}"
+    claim_key = seen["body"].pop("claim_key")
+    assert claim_key and len(claim_key) <= 64
     assert seen["body"] == {"capabilities": ["ffmpeg", "chrome"], "version": "0.1.0", "wait_s": 20, "state": "gpu_busy"}
     assert task is not None and task.kind == "keyframe"
+
+
+def test_a_retried_claim_resends_the_same_claim_key_and_a_new_call_gets_a_new_one():
+    keys = []
+
+    def handler(request):
+        keys.append(json.loads(request.content)["claim_key"])
+        if len(keys) == 1:
+            raise httpx.ConnectError("response lost")
+        return httpx.Response(204)
+
+    client = make_client(handler)
+    assert client.claim(["ffmpeg"], "0.1.0", 0) is None
+    assert len(keys) == 2 and keys[0] == keys[1]
+    assert client.claim(["ffmpeg"], "0.1.0", 0) is None
+    assert keys[2] != keys[0]
+
+
+def test_task_calls_carry_the_attempt_only_when_given():
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        if request.url.path.endswith("/fail"):
+            return httpx.Response(200, json={"requeued": False})
+        return httpx.Response(200, json={"lease_expires_at": "2026-09-29T12:06:00Z"})
+
+    client = make_client(handler)
+    client.task_heartbeat("t", 0.5, "s", attempt=2)
+    client.complete("t", {"keyframe": "k"}, attempt=2)
+    client.fail("t", "boom", False, attempt=2)
+    assert [b["attempt"] for b in bodies] == [2, 2, 2]
+    client.task_heartbeat("t", 0.5, "s")
+    client.complete("t", {"keyframe": "k"})
+    client.fail("t", "boom", False)
+    assert all("attempt" not in b for b in bodies[3:])
 
 
 def test_claim_204_means_no_task():

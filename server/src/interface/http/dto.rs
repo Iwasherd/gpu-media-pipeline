@@ -127,10 +127,18 @@ pub struct ClaimBody {
     pub report: ReportBody,
     #[serde(default)]
     pub wait_s: u64,
+    /// Idempotency key: a retried claim with the same key returns the lease
+    /// the lost first call took.
+    #[serde(default)]
+    pub claim_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct TaskHeartbeatBody {
+    /// The `attempt` of the claim. When present, only that attempt may
+    /// heartbeat.
+    #[serde(default)]
+    pub attempt: Option<i32>,
     pub progress: f64,
     #[serde(default)]
     pub stage: Option<String>,
@@ -140,6 +148,9 @@ pub struct TaskHeartbeatBody {
 
 #[derive(Debug, Deserialize)]
 pub struct CompleteBody {
+    /// The `attempt` of the claim (see `TaskHeartbeatBody`).
+    #[serde(default)]
+    pub attempt: Option<i32>,
     pub outputs: BTreeMap<String, String>,
     #[serde(default)]
     pub meta: Option<Value>,
@@ -147,6 +158,9 @@ pub struct CompleteBody {
 
 #[derive(Debug, Deserialize)]
 pub struct FailBody {
+    /// The `attempt` of the claim (see `TaskHeartbeatBody`).
+    #[serde(default)]
+    pub attempt: Option<i32>,
     pub error: String,
     #[serde(default)]
     pub retryable: bool,

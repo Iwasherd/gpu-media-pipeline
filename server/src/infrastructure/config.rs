@@ -1,5 +1,6 @@
 //! Configuration from the environment, validated once at startup.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use super::storage::S3Config;
@@ -30,6 +31,8 @@ pub struct Config {
     pub database_url: Option<String>,
     pub database_max_connections: u32,
     pub admin_token: String,
+    /// Listen address. Defaults to loopback so a bare run is never exposed.
+    pub bind_addr: IpAddr,
     pub port: u16,
     pub storage: StorageConfig,
     pub log_format: LogFormat,
@@ -41,6 +44,7 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("database", &self.database_url.is_some())
             .field("database_max_connections", &self.database_max_connections)
+            .field("bind_addr", &self.bind_addr)
             .field("port", &self.port)
             .field(
                 "storage",
@@ -81,6 +85,12 @@ impl Config {
                 "ADMIN_TOKEN must be at least {MIN_TOKEN_CHARS} characters"
             )));
         }
+        let bind_addr = match get("BIND_ADDR") {
+            None => IpAddr::from([127, 0, 0, 1]),
+            Some(value) => value
+                .parse()
+                .map_err(|_| error("BIND_ADDR must be an IP address"))?,
+        };
         let port = match get("PORT") {
             None => 8080,
             Some(value) => value
@@ -124,6 +134,7 @@ impl Config {
             database_url: get("DATABASE_URL"),
             database_max_connections,
             admin_token,
+            bind_addr,
             port,
             storage,
             log_format,
@@ -153,6 +164,17 @@ mod tests {
         assert!(config.database_url.is_none());
         assert_eq!(config.port, 8080);
         assert!(matches!(config.storage, StorageConfig::Local { .. }));
+    }
+
+    #[test]
+    fn binds_to_loopback_unless_told_otherwise() {
+        let default = config(&[("ADMIN_TOKEN", TOKEN)]).unwrap();
+        assert_eq!(default.bind_addr, IpAddr::from([127, 0, 0, 1]));
+        let open = config(&[("ADMIN_TOKEN", TOKEN), ("BIND_ADDR", "0.0.0.0")]).unwrap();
+        assert_eq!(open.bind_addr, IpAddr::from([0, 0, 0, 0]));
+        let v6 = config(&[("ADMIN_TOKEN", TOKEN), ("BIND_ADDR", "::1")]).unwrap();
+        assert!(v6.bind_addr.is_ipv6());
+        assert!(config(&[("ADMIN_TOKEN", TOKEN), ("BIND_ADDR", "not-an-ip")]).is_err());
     }
 
     #[test]

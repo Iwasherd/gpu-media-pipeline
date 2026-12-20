@@ -70,7 +70,8 @@ Postgres tests). A failed plan rolls back everything.
 WITH next AS (
   SELECT id FROM tasks
   WHERE (status = 'queued'
-         OR (status = 'leased' AND lease_expires_at < $now AND attempts < $max))
+         OR (status = 'leased' AND lease_expires_at < $now))
+    AND attempts < $max
     AND requires <@ $capabilities
   ORDER BY priority, created_at, id
   LIMIT 1 FOR UPDATE SKIP LOCKED)
@@ -87,10 +88,24 @@ FROM next WHERE t.id = next.id RETURNING ...
   over or monitor; a crashed worker costs at most one lease (180 s).
 - **Heartbeats extend the lease.** A worker that is alive but slow keeps its
   task; one that stops heartbeating loses it.
-- **Bounded attempts.** `attempts` counts claims, with a ceiling of 3. A lease
-  that expires after the last attempt is not re-claimed. The next claim (by
-  anyone) fails it lazily with `lease expired` and the project reacts as for a
-  permanent failure. This avoids a poison task cycling forever.
+- **Bounded attempts.** `attempts` counts claims, with a ceiling of 3 that the
+  claim enforces for queued and expired rows alike. A lease that expires after
+  the last attempt is not re-claimed. A task that is requeued after the last
+  attempt (its worker was revoked) is not claimed either. The next claim (by
+  anyone) fails both lazily (`lease expired`, `attempts exhausted`) and the
+  project reacts as for a permanent failure. This avoids a poison task
+  cycling forever and never grants a fourth attempt.
+- **Attempt fencing.** Results are fenced by worker and attempt. A claim
+  returns `attempt`; heartbeat, complete and fail send it back, and the server
+  refuses (`lease_lost`) a number other than the stored `attempts`. A stale
+  process of attempt 1 that shares the worker token with attempt 2 cannot
+  extend, fail or complete it. The check sits in the same statement or
+  transaction as the write. The field is optional for older workers.
+- **Claim idempotency.** A claim may carry a `claim_key`. The task remembers
+  the key it was leased with; a repeated call with the same key from the same
+  worker, while the lease is live, renews and returns that lease instead of
+  leasing another task, so a lost response neither orphans a lease for 180 s
+  nor burns an attempt.
 - **Capability routing** is a set-containment predicate on a `TEXT[]` column
   (`requires <@ caps`). Adding a capability needs no schema change.
 - **Priority** is `compose < keyframe < clip`: finish what is nearly done
@@ -127,7 +142,9 @@ reported state.
 | admin regenerates a keyframe while a task runs | the old task is `cancelled`, a new one is queued; the old worker gets `lease_lost` |
 | a superseded task's result arrives | refused; it cannot overwrite the new slot |
 | two active tasks for one scene and kind | impossible: partial unique index on `(project, scene, kind) WHERE status IN ('queued','leased')` |
-| worker revoked | its leased tasks return to `queued` in the same transaction, attempts kept |
+| worker revoked | its leased tasks return to `queued` in the same transaction, attempts kept; after the last attempt the next claim fails the task (`attempts exhausted`) |
+| a stale process of an earlier attempt reports | `409 lease_lost`, the attempt number does not match |
+| a claim is retried after a lost response | same lease returned (same `claim_key`), no attempt burned |
 | completing without uploading | `422 output_missing`, lease kept, upload and retry |
 
 Output keys include the attempt (`.../a{attempt}/file`), so two attempts of the
