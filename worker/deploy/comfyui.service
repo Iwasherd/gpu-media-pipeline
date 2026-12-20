@@ -1,0 +1,22 @@
+# ComfyUI for the media worker (systemd --user unit).
+# Install: cp deploy/comfyui.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+#          systemctl --user enable --now comfyui.service
+# Listens on loopback only; the worker is the only client. Adjust the paths to your ComfyUI checkout.
+
+[Unit]
+Description=ComfyUI (local image/video models for the media worker)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/ComfyUI
+ExecStart=%h/ComfyUI/.venv/bin/python main.py --listen 127.0.0.1 --port 8188
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+# Model offloading keeps tens of GB in RAM; let the kernel prefer killing ComfyUI over the desktop.
+OOMScoreAdjust=300
+Nice=5
+
+[Install]
+WantedBy=default.target

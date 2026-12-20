@@ -1,0 +1,23 @@
+# Rust
+/server/target/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Local state, secrets and media
+.env
+*.env
+data/
+*.token
+worker.toml
+!worker/deploy/worker.example.toml
+*.mp4
+*.mp3
+*.safetensors
+*.gguf
+*.ckpt
+*.pth

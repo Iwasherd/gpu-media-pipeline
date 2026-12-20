@@ -1,0 +1,32 @@
+# media-worker (systemd --user unit).
+# Install:
+#   mkdir -p ~/.config/media-worker && cp deploy/worker.example.toml ~/.config/media-worker/worker.toml
+#   (put the token into ~/.config/media-worker/token, chmod 600)
+#   cp deploy/media-worker.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+#   systemctl --user enable --now media-worker.service
+#   loginctl enable-linger "$USER"   # keep user services running without a login session
+# Pause claiming:  touch ~/.local/state/media-worker/pause   (remove the file to resume)
+
+[Unit]
+Description=media-worker (GPU render worker)
+Wants=network-online.target
+# Not Requires=: without ComfyUI the worker still takes template/ffmpeg tasks.
+After=network-online.target comfyui.service
+
+[Service]
+Type=simple
+# Adjust to where you installed the worker (a venv created with `uv sync`).
+WorkingDirectory=%h/media-worker
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/media-worker/.venv/bin/media-worker run --config %h/.config/media-worker/worker.toml
+# SIGTERM aborts the running task (ComfyUI prompt cancelled) and reports it as retryable.
+KillSignal=SIGTERM
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

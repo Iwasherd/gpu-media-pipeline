@@ -1,0 +1,93 @@
+# media-worker configuration (example; no secrets here).
+# Copy to ~/.config/media-worker/worker.toml and chmod 600.
+
+# The pipeline server's worker API (paths /claim, /heartbeat, /tasks/{id}/... are appended).
+api_base_url = "https://pipeline.example.com/api/worker"
+
+# The token "<worker uuid>.<43-char secret>" is shown once when an admin creates the worker.
+# Precedence: $MEDIA_WORKER_TOKEN, then `token`, then `token_file` (relative paths are resolved next to this file).
+token_file = "token"
+
+comfyui_url = "http://127.0.0.1:8188"
+# Same-machine ComfyUI: enables temp/upload cleanup and model checks in `media-worker check`.
+comfyui_dir = "~/ComfyUI"
+
+state_dir = "~/.local/state/media-worker"   # the `pause` file lives here
+work_dir = "~/.cache/media-worker"          # per-task scratch, removed after each task
+
+ffmpeg = "ffmpeg"
+ffprobe = "ffprobe"
+chrome = "/usr/bin/google-chrome"
+nvidia_smi = "nvidia-smi"
+
+# Advertise `comfyui` only while at least this much VRAM is free of other processes (ComfyUI's own share excluded).
+min_free_vram_mb = 10000
+claim_wait_s = 20            # long poll, 0..25
+heartbeat_interval_s = 30
+request_timeout_s = 30
+max_retries = 5
+comfy_timeout_s = 1800
+keep_work_dirs = false
+
+# Remote image API (an Images API compatible endpoint) for projects with keyframe_model "remote" and for
+# reference-image edits. Optional: without a key the worker does not advertise `remote_image`. With one it does,
+# even while the GPU is busy. Precedence: $MEDIA_WORKER_REMOTE_IMAGE_KEY, then `remote_image_key_file`
+# (one line, chmod 600; relative paths are resolved next to this file). The key itself is never accepted inline.
+# remote_image_key_file = "remote-image-key"
+# remote_image_base_url = "https://images.example.com/v1"
+
+[backend]
+# "comfyui" = the real GPU backend. "mock" = deterministic CPU renderer (demos, CI, machines without a GPU).
+kind = "comfyui"
+# "http" = the remote image API above. "mock" = deterministic CPU images, no network, no key needed.
+remote_image = "http"
+
+[models]
+# generated/device_screen keyframes: "qwen_image" (Qwen-Image-2512 Q4 + Lightning 8 steps) or "z_image".
+# The result is center-cropped to the canvas.
+keyframe_model = "qwen_image"
+qwen_image_unet = "qwen-image-2512-Q4_K_S.gguf"
+qwen_image_lora = "Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors"
+qwen_image_portrait = [928, 1664]
+qwen_image_feed = [1056, 1320]
+# Z-Image-Turbo keyframes.
+zimage_unet = "z_image_turbo_bf16.safetensors"
+zimage_clip = "qwen_3_4b_fp8_mixed.safetensors"
+zimage_vae = "ae.safetensors"
+zimage_steps = 9
+zimage_portrait = [1088, 1920]
+zimage_feed = [1088, 1360]
+# Remote image API. quality: low | medium | high | auto.
+# Sizes: edges multiples of 16, aspect within 1:3..3:1, 655360..8294400 pixels; center-cropped to the canvas.
+remote_image_model = "image-model-1"
+remote_image_quality = "high"
+remote_image_portrait = [1088, 1920]
+remote_image_feed = [1088, 1360]
+remote_image_timeout_s = 300
+# Wan 2.2 I2V A14B, Lightning 4 steps at 576x1024, then RIFE x2 and lanczos to the canvas at 30 fps.
+wan_high = "Wan2.2-I2V-A14B-HighNoise-Q6_K.gguf"
+wan_low = "Wan2.2-I2V-A14B-LowNoise-Q6_K.gguf"
+wan_lightning = true
+wan_lora_high = "wan22_i2v_lightning_high.safetensors"
+wan_lora_low = "wan22_i2v_lightning_low.safetensors"
+wan_clip = "umt5_xxl_fp8_e4m3fn_scaled.safetensors"
+wan_vae = "wan_2.1_vae.safetensors"
+wan_width = 576
+wan_height = 1024
+wan_steps = 4
+wan_max_frames = 81
+rife_enabled = true
+rife_ckpt = "rife49.pth"
+rife_multiplier = 2
+
+[render]
+x264_preset = "medium"
+x264_crf = 17
+ken_burns_zoom = 1.12
+hold_zoom = 1.04
+screen_brightness = 0.95
+screen_smooth = 4.0
+screen_stabilize = 1.03
+# Optional end card extras; empty = not shown.
+end_card_cta = ""
+footer_text = ""
