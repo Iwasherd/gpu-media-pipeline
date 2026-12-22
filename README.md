@@ -228,4 +228,4 @@ the demo against a real server and worker.
 
 ## License
 
-Not chosen yet; see `LICENSE.TODO`.
+MIT. See [LICENSE](LICENSE).
